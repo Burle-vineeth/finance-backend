@@ -6,6 +6,7 @@ const CollectionEntry = require('../models/CollectionEntry');
 const { loanSchedule, interestRates, todayKey, dayKey, installmentCount } = require('../services/schedule');
 const { parseCustomInstallments, planProblems, samePlan, planSummary } = require('../services/customInstallments');
 const { repaidOnDayByLoan, lastRepaymentByLoan } = require('../services/repayments');
+const { currentCash, lockCash } = require('../services/cash');
 const { withTransaction } = require('../utils/withTransaction');
 const { HttpError, sendError } = require('../utils/httpError');
 
@@ -87,7 +88,7 @@ const parseDay = (value, label) => {
 
 // @desc    Get all loans
 // @route   GET /api/loans
-// @access  Public
+// @access  Admin
 const getLoans = async (req, res) => {
   try {
     const loans = await Loan.find().populate('client').sort({ createdAt: -1 }).lean();
@@ -117,56 +118,53 @@ const getLoans = async (req, res) => {
 
 // @desc    Originate a new loan
 // @route   POST /api/loans
-// @access  Public
+// @access  Admin
+// The loan is lent from all the business's cash: the admin's hand and what staff hold (collected, not yet handed
+// over) together. Checking the cash, creating the loan and recording its disbursement happen in one transaction
+// under the cash lock, so a failure leaves nothing behind and two loans at once can't both spend the same money.
 const addLoan = async (req, res) => {
   try {
     const { client, principalAmount, expectedReturnAmount, paymentFrequency, startDate } = req.body;
     const { collectionStartDate, ...terms } = loanTerms(req.body);
+    if (typeof principalAmount !== 'number' || !Number.isFinite(principalAmount) || principalAmount <= 0) {
+      throw new HttpError(400, 'The principal must be a number greater than zero');
+    }
+    if (!mongoose.isValidObjectId(client)) throw new HttpError(400, 'Choose a client');
+    const start = startDate ? new Date(startDate) : new Date();
+    if (Number.isNaN(start.getTime())) throw new HttpError(400, 'The disbursement date must be a valid date');
 
-    // Calculate cash on hand
-    const cashStats = await Transaction.aggregate([
-      {
-        $group: {
-          _id: null,
-          totalCapitalInjected: { $sum: { $cond: [{ $eq: ['$type', 'CAPITAL_INJECTION'] }, '$amount', 0] } },
-          totalCapitalWithdrawn: { $sum: { $cond: [{ $eq: ['$type', 'CAPITAL_WITHDRAWAL'] }, '$amount', 0] } },
-          totalDisbursed: { $sum: { $cond: [{ $eq: ['$type', 'DISBURSEMENT'] }, '$amount', 0] } },
-          totalRepaid: { $sum: { $cond: [{ $eq: ['$type', 'REPAYMENT'] }, '$amount', 0] } },
-          totalExpenses: { $sum: { $cond: [{ $eq: ['$type', 'BUSINESS_EXPENSE'] }, '$amount', 0] } },
-        }
+    const loan = await withTransaction(async (session) => {
+      if (!(await Client.exists({ _id: client }).session(session))) throw new HttpError(404, 'Client not found');
+
+      await lockCash(session);
+      const { total, withStaff } = await currentCash(session);
+      if (principalAmount > total + 0.005) {
+        const left = rupees(Math.max(0, total));
+        throw new HttpError(400, withStaff > 0.005
+          ? `Not enough cash to lend ${rupees(principalAmount)}: you and staff have ${left} together`
+          : `Not enough cash to lend ${rupees(principalAmount)}: you have ${left}`);
       }
-    ]);
 
-    let cashOnHand = 0;
-    if (cashStats.length > 0) {
-      const stats = cashStats[0];
-      const totalCapital = stats.totalCapitalInjected - stats.totalCapitalWithdrawn;
-      cashOnHand = totalCapital - stats.totalDisbursed + stats.totalRepaid - stats.totalExpenses;
-    }
+      const [created] = await Loan.create([{
+        client,
+        principalAmount,
+        expectedReturnAmount,
+        paymentFrequency,
+        ...terms,
+        startDate: start,
+        collectionStartDate: collectionStartDate ? new Date(collectionStartDate) : undefined,
+      }], { session });
 
-    if (principalAmount > cashOnHand) {
-      return res.status(400).json({ success: false, error: ['Insufficient cash on hand to disburse this loan'] });
-    }
-
-    // Create the loan
-    const loan = await Loan.create({
-      client,
-      principalAmount,
-      expectedReturnAmount,
-      paymentFrequency,
-      ...terms,
-      startDate: startDate ? new Date(startDate) : new Date(),
-      collectionStartDate: collectionStartDate ? new Date(collectionStartDate) : undefined
-    });
-
-    // Automatically log the DISBURSEMENT transaction to keep ledger perfectly in sync
-    await Transaction.create({
-      type: 'DISBURSEMENT',
-      amount: principalAmount,
-      client: client,
-      loan: loan._id,
-      date: startDate ? new Date(startDate) : new Date(),
-      notes: 'Initial Loan Disbursement'
+      // The DISBURSEMENT keeps the ledger in step with the loan
+      await Transaction.create([{
+        type: 'DISBURSEMENT',
+        amount: principalAmount,
+        client,
+        loan: created._id,
+        date: start,
+        notes: 'Initial Loan Disbursement',
+      }], { session });
+      return created;
     });
 
     res.status(201).json({ success: true, data: loan });
@@ -174,13 +172,12 @@ const addLoan = async (req, res) => {
     if (error instanceof HttpError) {
       return res.status(error.status).json({ success: false, error: [error.message] });
     }
-    console.error('ADD LOAN ERROR:', error);
     if (error.name === 'ValidationError') {
       const messages = Object.values(error.errors).map((val) => val.message);
       return res.status(400).json({ success: false, error: messages });
-    } else {
-      return res.status(500).json({ success: false, error: 'Server Error', details: error.message });
     }
+    console.error('ADD LOAN ERROR:', error);
+    return res.status(500).json({ success: false, error: ['Server Error'] });
   }
 };
 

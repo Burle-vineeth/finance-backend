@@ -22,6 +22,19 @@ const clientSchema = new mongoose.Schema(
       enum: ['ACTIVE', 'INACTIVE', 'DEFAULTER'],
       default: 'ACTIVE',
     },
+    // The client's credit score (see services/clientScore), stored when the admin refreshes scores; left unset
+    // until the first refresh. score is null when there was nothing to score yet (reason says why).
+    creditScore: {
+      type: {
+        _id: false,
+        score: { type: Number, default: null },
+        band: { type: String, default: null },
+        reason: { type: String, default: null },
+        factors: [{ _id: false, key: String, name: String, weight: Number, score: Number, summary: String }],
+        calculatedAt: { type: Date, required: true },
+      },
+      default: undefined,
+    },
   },
   {
     timestamps: true,
