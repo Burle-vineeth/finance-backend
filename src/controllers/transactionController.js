@@ -2,18 +2,31 @@ const Transaction = require('../models/Transaction');
 const Loan = require('../models/Loan');
 const CollectionEntry = require('../models/CollectionEntry');
 const { applyRepayment } = require('../services/repayments');
-const { cashSplit } = require('../services/cash');
+const { currentCash, lockCash } = require('../services/cash');
 const { withTransaction } = require('../utils/withTransaction');
 const { HttpError, sendError } = require('../utils/httpError');
 
 const EPSILON = 0.005;
 const CASH_HOLDERS = ['ADMIN', 'STAFF'];
+// Entries that only move money in or out of the business, with no loan
+const CAPITAL_TYPES = ['CAPITAL_INJECTION', 'CAPITAL_WITHDRAWAL', 'BUSINESS_EXPENSE'];
 const round2 = (value) => Math.round(value * 100) / 100;
 const rupees = (amount) => `₹${Math.max(0, amount).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
 
-// Where the cash is now: with staff, and in the admin's hand
-const currentSplit = async (session = null) =>
-  cashSplit(await Transaction.find().select('type amount cashWith').session(session).lean());
+const parseAmount = (value) => {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    throw new HttpError(400, 'Amount must be a number greater than zero');
+  }
+  return round2(value);
+};
+
+// The entry's date: as given, or now when left out
+const parseDate = (value) => {
+  if (value === undefined || value === null || value === '') return new Date();
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) throw new HttpError(400, 'A valid date is required');
+  return date;
+};
 
 // @desc    Get all transactions (Ledger)
 // @route   GET /api/transactions
@@ -39,7 +52,7 @@ const getTransactions = async (req, res) => {
 // @access  Admin
 const getCashSplit = async (req, res) => {
   try {
-    res.json({ success: true, data: await currentSplit() });
+    res.json({ success: true, data: await currentCash() });
   } catch (error) {
     sendError(res, error, 'Cash Split Error:');
   }
@@ -71,33 +84,33 @@ const addTransaction = async (req, res) => {
 
     if (type === 'CASH_TRANSFER') {
       if (!cashWith) throw new HttpError(400, 'Say where the cash moved to: ADMIN (received from staff) or STAFF (moved to staff)');
-      if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) {
-        throw new HttpError(400, 'Amount must be a number greater than zero');
-      }
+      const value = parseAmount(amount);
+      const when = parseDate(date);
       const transaction = await withTransaction(async (session) => {
-        const { withStaff, inHand } = await currentSplit(session);
+        await lockCash(session);
+        const { withStaff, inHand } = await currentCash(session);
         const available = cashWith === 'ADMIN' ? withStaff : inHand;
-        if (amount > available + EPSILON) {
+        if (value > available + EPSILON) {
           throw new HttpError(400, cashWith === 'ADMIN' ? `Staff have only ${rupees(available)}` : `You have only ${rupees(available)}`);
         }
         const [created] = await Transaction.create([{
-          type, amount: round2(amount), cashWith, date: date ? new Date(date) : new Date(), notes,
+          type, amount: value, cashWith, date: when, notes,
         }], { session });
         return created;
       });
       return res.status(201).json({ success: true, data: transaction });
     }
 
-    // Create the transaction record
+    // Disbursements are made by giving a loan (POST /api/loans), so the loan and its ledger entry stay together
+    if (!CAPITAL_TYPES.includes(type)) {
+      throw new HttpError(400, 'Type must be REPAYMENT, CASH_TRANSFER, CAPITAL_INJECTION, CAPITAL_WITHDRAWAL or BUSINESS_EXPENSE');
+    }
+    if (notes !== undefined && notes !== null && typeof notes !== 'string') throw new HttpError(400, 'Note must be text');
     const transaction = await Transaction.create({
       type,
-      amount,
-      client: client || null,
-      loan: loan || null,
-      date: date ? new Date(date) : new Date(),
-      principalPortion: 0,
-      profitPortion: 0,
-      notes
+      amount: parseAmount(amount),
+      date: parseDate(date),
+      notes: notes?.trim() || undefined,
     });
 
     res.status(201).json({ success: true, data: transaction });
@@ -120,8 +133,26 @@ const deleteTransaction = async (req, res) => {
       // Undoing money that went to staff can't leave them holding less than nothing: what they have since handed
       // over has to be undone first
       const leftStaff = transaction.cashWith === 'STAFF' && ['REPAYMENT', 'CASH_TRANSFER'].includes(transaction.type);
-      if (leftStaff && (await currentSplit(session)).withStaff - transaction.amount < -EPSILON) {
+      if (leftStaff) await lockCash(session);
+      if (leftStaff && (await currentCash(session)).withStaff - transaction.amount < -EPSILON) {
         throw new HttpError(409, 'Staff have already given you this money. Undo the "Staff gave me" entry first.');
+      }
+
+      // Undoing a disbursement undoes the loan it gave: the loan goes too, so it no longer counts as money lent out
+      // or shows up to collect. Only a loan nothing has happened on yet can go: its repayments, and staff
+      // collections waiting for approval, have to be undone or rejected first.
+      if (transaction.type === 'DISBURSEMENT' && transaction.loan) {
+        const [repayments, waiting] = await Promise.all([
+          Transaction.countDocuments({ type: 'REPAYMENT', loan: transaction.loan }).session(session),
+          CollectionEntry.countDocuments({ loan: transaction.loan, status: 'PENDING' }).session(session),
+        ]);
+        if (repayments) {
+          throw new HttpError(409, `This loan has ${repayments} ${repayments === 1 ? 'repayment' : 'repayments'}. Undo ${repayments === 1 ? 'it' : 'them'} first.`);
+        }
+        if (waiting) {
+          throw new HttpError(409, `Staff collections for this loan are waiting for approval. Reject ${waiting === 1 ? 'it' : 'them'} first.`);
+        }
+        await Loan.deleteOne({ _id: transaction.loan }, { session });
       }
 
       // Reverse loan calculations if it was a repayment

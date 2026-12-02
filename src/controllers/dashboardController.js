@@ -27,53 +27,51 @@ const URGENCY = { OVERDUE: 0, PARTLY_PAID: 1, DUE_TODAY: 2, UPCOMING: 3, UP_TO_D
 
 // @desc    Get dashboard metrics
 // @route   GET /api/dashboard
-// @access  Public
+// @access  Admin
 const getDashboardMetrics = async (req, res) => {
   try {
     // 1. Calculate Capital and Cash Flow from Ledger
-    // Both reads are independent, so run them together. The ledger is only read here,
-    // so .lean() skips building full Mongoose documents for every transaction.
-    const [transactions, activeLoans, pendingEntries] = await Promise.all([
-      Transaction.find().lean(),
+    // Days are India days, so "today" doesn't flip at 5:30 am as it would on the server's UTC clock
+    const today = todayKey();
+    // The ledger is added up by the database (one row per type and hand), and only today's repayments are read
+    // one by one, so the dashboard doesn't load every entry the business has ever made
+    const [ledgerTotals, todayRepayments, activeLoans, pendingEntries] = await Promise.all([
+      Transaction.aggregate([
+        { $group: { _id: { type: '$type', cashWith: '$cashWith' }, amount: { $sum: '$amount' }, profit: { $sum: '$profitPortion' } } },
+      ]),
+      Transaction.find({
+        type: 'REPAYMENT',
+        // A generous UTC window around the India day, narrowed below
+        date: { $gte: keyToDate(addDays(today, -1)), $lt: keyToDate(addDays(today, 2)) },
+      }).select('loan amount date').lean(),
       Loan.find({ status: 'ACTIVE' }).populate('client'),
       CollectionEntry.find({ status: 'PENDING' }).select('loan amount date').lean(),
     ]);
 
-    let totalCapitalInjected = 0;
-    let totalCapitalWithdrawn = 0;
-    let totalDisbursed = 0;
-    let totalRepaid = 0;
-    let realizedProfit = 0;
-    let totalExpenses = 0;
-    
-    // Days are India days, so "today" doesn't flip at 5:30 am as it would on the server's UTC clock
-    const today = todayKey();
+    const groups = ledgerTotals.map((g) => ({ type: g._id.type, cashWith: g._id.cashWith, amount: g.amount, profit: g.profit || 0 }));
+    const sumOf = (type, field = 'amount') => groups.filter((g) => g.type === type).reduce((sum, g) => sum + g[field], 0);
+    const totalCapitalInjected = sumOf('CAPITAL_INJECTION');
+    const totalCapitalWithdrawn = sumOf('CAPITAL_WITHDRAWAL');
+    const totalDisbursed = sumOf('DISBURSEMENT');
+    const totalRepaid = sumOf('REPAYMENT');
+    const realizedProfit = sumOf('REPAYMENT', 'profit');
+    const totalExpenses = sumOf('BUSINESS_EXPENSE');
+
     let todayCollections = 0;
     const paidTodayByLoan = new Map();
-
-    transactions.forEach(t => {
-      if (t.type === 'CAPITAL_INJECTION') totalCapitalInjected += t.amount;
-      if (t.type === 'CAPITAL_WITHDRAWAL') totalCapitalWithdrawn += t.amount;
-      if (t.type === 'DISBURSEMENT') totalDisbursed += t.amount;
-      if (t.type === 'BUSINESS_EXPENSE') totalExpenses += t.amount;
-      if (t.type === 'REPAYMENT') {
-        totalRepaid += t.amount;
-        realizedProfit += t.profitPortion || 0;
-        
-        if (dayKey(t.date) === today) {
-          todayCollections += t.amount;
-          if (t.loan) {
-            const loanId = t.loan.toString();
-            paidTodayByLoan.set(loanId, (paidTodayByLoan.get(loanId) || 0) + t.amount);
-          }
-        }
+    todayRepayments.forEach(t => {
+      if (dayKey(t.date) !== today) return;
+      todayCollections += t.amount;
+      if (t.loan) {
+        const loanId = t.loan.toString();
+        paidTodayByLoan.set(loanId, (paidTodayByLoan.get(loanId) || 0) + t.amount);
       }
     });
 
     const totalCapital = totalCapitalInjected - totalCapitalWithdrawn;
     const cashOnHand = totalCapital - totalDisbursed + totalRepaid - totalExpenses;
     // The same cash, split between the admin's hand and the staff's (collected, not yet handed over)
-    const { withStaff: cashWithStaff, inHand: cashInHand } = cashSplit(transactions);
+    const { withStaff: cashWithStaff, inHand: cashInHand } = cashSplit(groups);
     const netProfit = realizedProfit - totalExpenses;
 
     // 2. Calculate Market Metrics from Active Loans

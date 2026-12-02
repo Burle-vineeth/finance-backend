@@ -336,6 +336,7 @@ module.exports = {
   installmentPlan,
   loanSchedule,
   dueTimelineOf,
+  timelineOf,
   feesTotal,
   installmentsBetween,
   interestRates,
