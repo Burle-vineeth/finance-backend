@@ -15,6 +15,7 @@ const Loan = require('../src/models/Loan');
 const Transaction = require('../src/models/Transaction');
 const User = require('../src/models/User');
 const CollectionEntry = require('../src/models/CollectionEntry');
+const SavingsGoal = require('../src/models/SavingsGoal');
 
 let replSet;
 const app = createApp();
@@ -32,7 +33,7 @@ const stopDb = async () => {
 };
 
 const clearDb = async () => {
-  await Promise.all([AppConfig, Client, Loan, Transaction, User, CollectionEntry].map((m) => m.deleteMany({})));
+  await Promise.all([AppConfig, Client, Loan, Transaction, User, CollectionEntry, SavingsGoal].map((m) => m.deleteMany({})));
 };
 
 const auth = (token) => ({ Authorization: `Bearer ${token}` });
@@ -78,5 +79,5 @@ const today = () => todayKey();
 
 module.exports = {
   app, request, startDb, stopDb, clearDb, auth, seedLegacyPin, login, seedTeam, seedLoan, today,
-  models: { AppConfig, Client, Loan, Transaction, User, CollectionEntry },
+  models: { AppConfig, Client, Loan, Transaction, User, CollectionEntry, SavingsGoal },
 };

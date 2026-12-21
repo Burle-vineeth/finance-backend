@@ -30,6 +30,8 @@ const createApp = () => {
   app.use('/api/loans', adminOnly, require('./routes/loanRoutes'));
   app.use('/api/transactions', adminOnly, require('./routes/transactionRoutes'));
   app.use('/api/dashboard', adminOnly, require('./routes/dashboardRoutes'));
+  // Savings goals with milestones, kept apart from the business ledger
+  app.use('/api/savings', adminOnly, require('./routes/savingsRoutes'));
 
   app.get('/', (req, res) => {
     res.send('Finance Backend API is running');
